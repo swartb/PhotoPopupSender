@@ -10,180 +10,401 @@ import PhotosUI
 
 // Hoofdscherm waarmee je een foto kiest of maakt en die via HTTP naar een Windows receiver stuurt.
 
-// SwiftUI view voor het selecteren/scannen en versturen van een foto
+// MARK: - Status-model
+
+/// Expliciete uploadstatus zodat de UI niet op tekstinhoud hoeft te vertrouwen.
+private enum UploadStatus {
+    case idle
+    case loadingPhoto
+    case readyToSend
+    case uploading
+    case success
+    case failure(String)
+
+    /// Leesbare melding voor de gebruiker.
+    var message: String {
+        switch self {
+        case .idle:               return "Kies een foto om te beginnen."
+        case .loadingPhoto:       return "Foto laden…"
+        case .readyToSend:        return "Klaar om te versturen ✅"
+        case .uploading:          return "Uploaden…"
+        case .success:            return "Verstuurd ✅ (popup zou nu op je PC moeten verschijnen)"
+        case .failure(let msg):   return msg
+        }
+    }
+
+    var isError: Bool {
+        if case .failure = self { return true }
+        return false
+    }
+
+    var isSuccess: Bool {
+        switch self {
+        case .readyToSend, .success: return true
+        default: return false
+        }
+    }
+}
+
+// MARK: - Gedeelde ViewModifiers
+
+/// Geeft een zachte spring-indruk-animatie aan elk interactief element.
+private struct PressEffectModifier: ViewModifier {
+    @State private var isPressed = false
+
+    func body(content: Content) -> some View {
+        content
+            .scaleEffect(isPressed ? 0.97 : 1.0)
+            .animation(.spring(response: 0.25, dampingFraction: 0.6), value: isPressed)
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { _ in isPressed = true }
+                    .onEnded   { _ in isPressed = false }
+            )
+    }
+}
+
+private extension View {
+    func pressEffect() -> some View { modifier(PressEffectModifier()) }
+}
+
+/// Past de omlijnd-knopstijl toe (secundaire actiekleur met rand).
+private struct SecondaryButtonStyle: ViewModifier {
+    var isDisabled: Bool = false
+
+    func body(content: Content) -> some View {
+        content
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 13)
+            .background(AppTheme.cardBackground)
+            .foregroundStyle(isDisabled ? AppTheme.secondaryLabel : AppTheme.accent)
+            .clipShape(RoundedRectangle(cornerRadius: AppTheme.cornerRadiusMedium, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: AppTheme.cornerRadiusMedium, style: .continuous)
+                    .strokeBorder(isDisabled ? Color(.systemFill) : AppTheme.accent, lineWidth: 1.5)
+            )
+    }
+}
+
+private extension View {
+    func secondaryButtonAppearance(isDisabled: Bool = false) -> some View {
+        modifier(SecondaryButtonStyle(isDisabled: isDisabled))
+    }
+}
+
+// MARK: - Hulp-views
+
+/// Kaart-container die een consistente achtergrond, hoekradius en schaduw toepast.
+private struct CardView<Content: View>: View {
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        content
+            .padding(AppTheme.itemSpacing)
+            .background(AppTheme.cardBackground)
+            .clipShape(RoundedRectangle(cornerRadius: AppTheme.cornerRadiusMedium, style: .continuous))
+            .shadow(color: AppTheme.cardShadowColor,
+                    radius: AppTheme.cardShadowRadius,
+                    x: 0, y: AppTheme.cardShadowY)
+    }
+}
+
+/// Primaire actieknop met een vaste, herkenbare stijl.
+private struct PrimaryButton: View {
+    let title: String
+    let icon: String
+    var isLoading: Bool = false
+    var isDisabled: Bool = false
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                if isLoading {
+                    ProgressView()
+                        .progressViewStyle(.circular)
+                        .tint(.white)
+                        .scaleEffect(0.85)
+                } else {
+                    Image(systemName: icon)
+                }
+                Text(title)
+                    .fontWeight(.semibold)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 14)
+            .background(isDisabled ? Color(.systemFill) : AppTheme.accent)
+            .foregroundStyle(isDisabled ? AppTheme.secondaryLabel : .white)
+            .clipShape(RoundedRectangle(cornerRadius: AppTheme.cornerRadiusMedium, style: .continuous))
+        }
+        .disabled(isDisabled)
+        .pressEffect()
+    }
+}
+
+/// Secundaire (omlijnd) actieknop.
+private struct SecondaryButton: View {
+    let title: String
+    let icon: String
+    var isDisabled: Bool = false
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: icon)
+                Text(title)
+                    .fontWeight(.medium)
+            }
+            .secondaryButtonAppearance(isDisabled: isDisabled)
+        }
+        .disabled(isDisabled)
+        .pressEffect()
+    }
+}
+
+// MARK: - Hoofdview
+
+/// SwiftUI view voor het selecteren/scannen en versturen van een foto.
 struct ContentView: View {
+
     // MARK: - Status en invoervelden
     @State private var baseUrl: String = "http://192.168.2.20:5055" // Basis-URL van de Windows receiver (zonder pad)
-    @State private var showCamera = false                          // Toont de camera-sheet
+    @State private var showCamera = false                           // Toont de camera-sheet
 
-    @State private var selectedItem: PhotosPickerItem?             // Geselecteerd item uit de fotobibliotheek
-    @State private var previewImage: UIImage?                      // Voorvertoning van de gekozen/gemaakte foto
-    @State private var isUploading = false                         // Upload is bezig-indicator
-    @State private var statusText: String = "Kies een foto om te beginnen." // Status/feedback naar de gebruiker
+    @State private var selectedItem: PhotosPickerItem?              // Geselecteerd item uit de fotobibliotheek
+    @State private var previewImage: UIImage?                       // Voorvertoning van de gekozen/gemaakte foto
+    @State private var isUploading = false                          // Upload is bezig-indicator
+    @State private var status: UploadStatus = .idle                 // Huidige uploadstatus
 
     // MARK: - UI
     var body: some View {
-        NavigationView {
+        NavigationStack {
             ScrollView {
-                VStack(spacing: 16) {
+                VStack(spacing: AppTheme.sectionSpacing) {
 
-                    // Invoer voor doel-URL
-                    GroupBox("Windows receiver") {
-                        VStack(alignment: .leading, spacing: 10) {
-                            TextField("Base URL (bv. http://192.168.2.20:5055)", text: $baseUrl)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .keyboardType(.URL)
-                                .textFieldStyle(.roundedBorder) // Voer de basis-URL van de receiver in
-                                .submitLabel(.done)
-                        }
-                    }
+                    // ── App-header ──────────────────────────────────────────
+                    appHeader
 
-                    // Foto kiezen uit bibliotheek of alternatieven (camera)
-                    PhotosPicker(selection: $selectedItem, matching: .images) {
-                        HStack(spacing: 8) {
-                            Image(systemName: "photo.on.rectangle")
-                            Text("Kies foto")
-                                .fontWeight(.semibold)
-                            Spacer()
-                        }
-                        .padding()
-                        .background(.blue.opacity(0.12))
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-                    .frame(maxWidth: .infinity)
+                    // ── Invoer voor doel-URL ────────────────────────────────
+                    urlCard
 
-                    HStack(spacing: 12) {
-                        // Start de camera om direct een foto te nemen
-                        Button {
-                            showCamera = true
-                        } label: {
-                            Label("Maak foto", systemImage: "camera")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(!UIImagePickerController.isSourceTypeAvailable(.camera))
-                    }
+                    // ── Fotoknoppen ─────────────────────────────────────────
+                    photoSelectionSection
 
-                    // Voorvertoning van de geselecteerde/gemaakte foto
+                    // ── Voorvertoning ───────────────────────────────────────
                     if let img = previewImage {
-                        Image(uiImage: img)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(height: 160)
-                            .cornerRadius(12)
-                            .shadow(radius: 4)
-                            .padding(.vertical)
+                        imagePreviewCard(img)
                     }
-                    // Verstuurknop; disabled tijdens upload of zonder afbeelding
-                    Button {
+
+                    // ── Verstuurknop ────────────────────────────────────────
+                    PrimaryButton(
+                        title: isUploading ? "Versturen…" : "Stuur naar PC",
+                        icon: "paperplane.fill",
+                        isLoading: isUploading,
+                        isDisabled: previewImage == nil || isUploading
+                    ) {
                         Task { await send() }
-                    } label: {
-                        HStack {
-                            Image(systemName: "paperplane.fill")
-                            Text(isUploading ? "Versturen..." : "Stuur naar PC")
-                        }
-                        .frame(maxWidth: .infinity)
                     }
-                    .disabled(previewImage == nil || isUploading)
-                    .buttonStyle(.borderedProminent)
 
-                    // Korte statusmelding voor de gebruiker
-                    Text(statusText)
-                        .font(.footnote)
-                        .foregroundColor(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    // ── Statusmelding ───────────────────────────────────────
+                    statusBanner
 
-                    Spacer()
+                    Spacer(minLength: 40)
                 }
-                .padding(.horizontal)
+                .padding(AppTheme.pagePadding)
             }
-            .navigationTitle("PhotoPopup Sender")
+            .background(AppTheme.pageBackground.ignoresSafeArea())
+            .navigationBarHidden(true)
             .scrollDismissesKeyboard(.interactively)
             .toolbar {
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
                     Button("Gereed") {
-                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                        UIApplication.shared.sendAction(
+                            #selector(UIResponder.resignFirstResponder),
+                            to: nil, from: nil, for: nil)
                     }
                 }
             }
             // Laad een voorvertoning wanneer de gebruiker een foto kiest
             .onChange(of: selectedItem) { _, newItem in
-
                 Task { await loadPreview(from: newItem) }
-
             }
             .sheet(isPresented: $showCamera) {
-                // Callback met de gemaakte foto
                 ImagePicker(source: .camera) { img in
                     previewImage = img
-                    statusText = "Klaar om te versturen ✅"
+                    status = .readyToSend
                 }
             }
-
         }
+    }
+
+    // MARK: - Sub-views
+
+    /// Gebrandmerkte koptekst bovenaan het scherm.
+    private var appHeader: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "photo.stack.fill")
+                .font(.system(size: 32, weight: .semibold))
+                .foregroundStyle(AppTheme.accent)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("PhotoPopup Sender")
+                    .font(.title2)
+                    .fontWeight(.bold)
+                Text("Stuur foto's draadloos naar je PC")
+                    .font(.subheadline)
+                    .foregroundStyle(AppTheme.secondaryLabel)
+            }
+            Spacer()
+        }
+        .padding(.top, 8)
+    }
+
+    /// Kaart met het URL-invoerveld.
+    private var urlCard: some View {
+        CardView {
+            VStack(alignment: .leading, spacing: 8) {
+                Label("Windows receiver", systemImage: "desktopcomputer")
+                    .font(.subheadline)
+                    .fontWeight(.semibold)
+                    .foregroundStyle(AppTheme.secondaryLabel)
+
+                TextField("http://192.168.2.20:5055", text: $baseUrl)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .submitLabel(.done)
+                    .padding(10)
+                    .background(Color(.tertiarySystemFill))
+                    .clipShape(RoundedRectangle(cornerRadius: AppTheme.cornerRadiusSmall, style: .continuous))
+            }
+        }
+    }
+
+    /// Knoppen voor het kiezen van een foto uit de bibliotheek of de camera.
+    private var photoSelectionSection: some View {
+        HStack(spacing: AppTheme.itemSpacing) {
+            // Bibliotheek-picker ingepakt met de gedeelde secundaire knopstijl
+            PhotosPicker(selection: $selectedItem, matching: .images) {
+                HStack(spacing: 8) {
+                    Image(systemName: "photo.on.rectangle")
+                    Text("Bibliotheek")
+                        .fontWeight(.medium)
+                }
+                .secondaryButtonAppearance()
+            }
+            .pressEffect()
+
+            SecondaryButton(
+                title: "Camera",
+                icon: "camera",
+                isDisabled: !UIImagePickerController.isSourceTypeAvailable(.camera)
+            ) {
+                showCamera = true
+            }
+        }
+    }
+
+    /// Kaart met de voorvertoning van de gekozen foto.
+    private func imagePreviewCard(_ img: UIImage) -> some View {
+        CardView {
+            VStack(alignment: .leading, spacing: 8) {
+                Label("Voorvertoning", systemImage: "photo")
+                    .font(.subheadline)
+                    .fontWeight(.semibold)
+                    .foregroundStyle(AppTheme.secondaryLabel)
+
+                Image(uiImage: img)
+                    .resizable()
+                    .scaledToFit()
+                    .frame(maxWidth: .infinity)
+                    .frame(minHeight: 160, maxHeight: 280)
+                    .clipShape(RoundedRectangle(cornerRadius: AppTheme.cornerRadiusSmall, style: .continuous))
+            }
+        }
+        .transition(.opacity.combined(with: .scale(scale: 0.97)))
+        .animation(.easeInOut(duration: 0.25), value: previewImage != nil)
+    }
+
+    /// Statusbanner onderaan; kleur en icoon passen zich aan op basis van de uploadstatus.
+    private var statusBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: status.isError ? "exclamationmark.triangle.fill"
+                                             : status.isSuccess ? "checkmark.circle.fill"
+                                                                 : "info.circle.fill")
+                .foregroundStyle(status.isError ? .red : status.isSuccess ? .green : AppTheme.secondaryLabel)
+
+            Text(status.message)
+                .font(.footnote)
+                .foregroundStyle(status.isError ? .red : status.isSuccess ? .green : AppTheme.secondaryLabel)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(10)
+        .background(
+            (status.isError ? Color.red : status.isSuccess ? Color.green : Color(.systemFill))
+                .opacity(0.1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: AppTheme.cornerRadiusSmall, style: .continuous))
     }
 
     // MARK: - Helpers
-    /// Laadt een UIImage-voorvertoning uit een PhotosPickerItem
+
+    /// Laadt een UIImage-voorvertoning uit een PhotosPickerItem.
     private func loadPreview(from item: PhotosPickerItem?) async {
-        guard let item else { return } // Geen item geselecteerd
-        statusText = "Foto laden…"
-        // Laad binaire data en maak er een UIImage van
+        guard let item else { return }
+        status = .loadingPhoto
         do {
             if let data = try await item.loadTransferable(type: Data.self),
                let ui = UIImage(data: data) {
-                previewImage = ui // Voorvertoning instellen
-                statusText = "Klaar om te versturen ✅"
+                previewImage = ui
+                status = .readyToSend
             } else {
-                statusText = "Kon foto niet laden."
+                status = .failure("Kon foto niet laden.")
             }
         } catch {
-            statusText = "Fout bij laden: \(error.localizedDescription)"
+            status = .failure("Fout bij laden: \(error.localizedDescription)")
         }
     }
 
-    /// Converteert de afbeelding naar JPEG en verstuurt die naar de server
+    /// Converteert de afbeelding naar JPEG en verstuurt die naar de server.
     private func send() async {
-        guard let previewImage else { return } // Niets te versturen
+        guard let previewImage else { return }
         isUploading = true
         defer { isUploading = false }
 
-        // Converteer naar JPEG met redelijke kwaliteit voor Windows/clipboard
         guard let jpegData = previewImage.jpegData(compressionQuality: 0.92) else {
-            statusText = "Kon JPEG niet maken."
+            status = .failure("Kon JPEG niet maken.")
             return
         }
 
         // Bouw endpoint-URL (zorg dat trailing slashes verwijderd zijn)
-        let trimmed = baseUrl.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let trimmed = baseUrl
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard let url = URL(string: "\(trimmed)/push-photo") else {
-            statusText = "URL is ongeldig."
-            return // Valideer samengestelde URL
+            status = .failure("URL is ongeldig.")
+            return
         }
 
-        // Start upload
-        statusText = "Uploaden…"
+        status = .uploading
         do {
             try await uploadJPEG(to: url, jpegData: jpegData)
-            statusText = "Verstuurd ✅ (popup zou nu op je PC moeten verschijnen)" // Succesmelding
+            status = .success
         } catch {
-            statusText = "Upload mislukt: \(error.localizedDescription)"
+            status = .failure("Upload mislukt: \(error.localizedDescription)")
         }
     }
 
-    /// Maakt een multipart/form-data POST met het JPEG-bestand
+    /// Maakt een multipart/form-data POST met het JPEG-bestand.
     private func uploadJPEG(to url: URL, jpegData: Data) async throws {
         var request = URLRequest(url: url)
+        request.httpMethod = "POST"
 
-        request.httpMethod = "POST" // We gebruiken upload via POST
-
-        // Stel multipart boundary en Content-Type in
         let boundary = "Boundary-\(UUID().uuidString)"
         request.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
 
-        // Bouw multipart-body: 1 veld met bestandsnaam 'photo.jpg'
         var body = Data()
         body.append("--\(boundary)\r\n".data(using: .utf8)!)
         body.append("Content-Disposition: form-data; name=\"file\"; filename=\"photo.jpg\"\r\n".data(using: .utf8)!)
@@ -191,11 +412,10 @@ struct ContentView: View {
         body.append(jpegData)
         body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
 
-        // Voer upload uit en controleer HTTP-respons
         let (data, resp) = try await URLSession.shared.upload(for: request, from: body)
         guard let http = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-        guard (200...299).contains(http.statusCode) else { // Gooi fout bij niet-2xx
-            let msg = String(data: data, encoding: .utf8) ?? "HTTP \(http.statusCode)" // Lees eventuele foutboodschap van server
+        guard (200...299).contains(http.statusCode) else {
+            let msg = String(data: data, encoding: .utf8) ?? "HTTP \(http.statusCode)"
             throw NSError(domain: "Upload", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: msg])
         }
     }
