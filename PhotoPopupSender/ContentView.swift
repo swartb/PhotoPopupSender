@@ -14,6 +14,8 @@ import PhotosUI
 struct ContentView: View {
     // MARK: - Status en invoervelden
     @State private var baseUrl: String = "http://192.168.2.20:5055" // Basis-URL van de Windows receiver (zonder pad)
+    @State private var requirePassword: Bool = false               // Schakel wachtwoordauthenticatie in/uit
+    @State private var password: String = ""                       // Wachtwoord voor X-Auth header
     @State private var showCamera = false                          // Toont de camera-sheet
 
     @State private var selectedItem: PhotosPickerItem?             // Geselecteerd item uit de fotobibliotheek
@@ -27,7 +29,7 @@ struct ContentView: View {
             ScrollView {
                 VStack(spacing: 16) {
 
-                    // Invoer voor doel-URL
+                    // Invoer voor doel-URL en authenticatie
                     GroupBox("Windows receiver") {
                         VStack(alignment: .leading, spacing: 10) {
                             TextField("Base URL (bv. http://192.168.2.20:5055)", text: $baseUrl)
@@ -36,6 +38,14 @@ struct ContentView: View {
                                 .keyboardType(.URL)
                                 .textFieldStyle(.roundedBorder) // Voer de basis-URL van de receiver in
                                 .submitLabel(.done)
+                            Toggle("Wachtwoord vereist", isOn: $requirePassword) // Schakel X-Auth authenticatie in
+                            if requirePassword {
+                                SecureField("Wachtwoord", text: $password) // Wachtwoord voor X-Auth header
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                                    .textFieldStyle(.roundedBorder)
+                                    .submitLabel(.done)
+                            }
                         }
                     }
 
@@ -166,7 +176,8 @@ struct ContentView: View {
         // Start upload
         statusText = "Uploaden…"
         do {
-            try await uploadJPEG(to: url, jpegData: jpegData)
+            let authPassword = requirePassword ? password : nil
+            try await uploadJPEG(to: url, jpegData: jpegData, password: authPassword)
             statusText = "Verstuurd ✅ (popup zou nu op je PC moeten verschijnen)" // Succesmelding
         } catch {
             statusText = "Upload mislukt: \(error.localizedDescription)"
@@ -174,10 +185,15 @@ struct ContentView: View {
     }
 
     /// Maakt een multipart/form-data POST met het JPEG-bestand
-    private func uploadJPEG(to url: URL, jpegData: Data) async throws {
+    private func uploadJPEG(to url: URL, jpegData: Data, password: String?) async throws {
         var request = URLRequest(url: url)
 
         request.httpMethod = "POST" // We gebruiken upload via POST
+
+        // Voeg X-Auth header toe indien wachtwoord is ingesteld
+        if let pwd = password {
+            request.setValue(pwd, forHTTPHeaderField: "X-Auth")
+        }
 
         // Stel multipart boundary en Content-Type in
         let boundary = "Boundary-\(UUID().uuidString)"
@@ -196,6 +212,10 @@ struct ContentView: View {
         guard let http = resp as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         guard (200...299).contains(http.statusCode) else { // Gooi fout bij niet-2xx
             let msg = String(data: data, encoding: .utf8) ?? "HTTP \(http.statusCode)" // Lees eventuele foutboodschap van server
+            if http.statusCode == 401 { // Niet geautoriseerd: log ongeautoriseerde poging
+                print("Unauthorized attempt rejected by receiver: \(msg)")
+                throw NSError(domain: "Upload", code: 401, userInfo: [NSLocalizedDescriptionKey: "Niet geautoriseerd: ongeldig wachtwoord of token."])
+            }
             throw NSError(domain: "Upload", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: msg])
         }
     }
